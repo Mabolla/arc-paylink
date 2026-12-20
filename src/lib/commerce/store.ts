@@ -18,7 +18,19 @@ export class CommerceError extends Error {
     super(message);
   }
 }
-export const root = `commerce/v1/chain-${ARC_CHAIN_ID}/`;
+const legacyRoot = `commerce/v1/chain-${ARC_CHAIN_ID}/`;
+const transfer = /^transfers\/0x[a-f0-9]{64}\.json$/;
+
+function commerceRoot() {
+  const env = process.env.VERCEL_ENV;
+  const project = process.env.VERCEL_PROJECT_ID;
+  if (!process.env.VERCEL && !env && !project && process.env.NODE_ENV !== "production")
+    return `commerce/v2/local/development/chain-${ARC_CHAIN_ID}/`;
+  if (!project || !/^prj_[a-zA-Z0-9_-]+$/.test(project) ||
+      (env !== "preview" && env !== "production" && env !== "development"))
+    throw new CommerceError("Business storage deployment scope is missing or invalid.", 503);
+  return `commerce/v2/${project}/${env}/chain-${ARC_CHAIN_ID}/`;
+}
 const strongVersion = (value: string | undefined) => !!value && !value.startsWith("W/");
 
 export function blobCommerceStore(): CommerceStore {
@@ -28,9 +40,23 @@ export function blobCommerceStore(): CommerceStore {
       "Business storage is not configured on this deployment.",
       503,
     );
+  const root = commerceRoot();
+  function key(path: string, listing = false) {
+    if (/[\\%?#\x00-\x1f]/.test(path) || path.split("/").some(p => p === "." || p === ".."))
+      throw new CommerceError("Invalid storage path.");
+    // Keep the original chain-wide, create-only replay guard across deployments.
+    return (!listing && transfer.test(path) ? legacyRoot : root) + path;
+  }
+  function checked<T>(path: string, value: T, version: string) {
+    // Unscoped pilot claims are already spent, even if order IDs coincide.
+    if (transfer.test(path) && (value as { scope?: string } | null)?.scope !== root)
+      throw new CommerceError("Transfer already belongs to another order.", 409);
+    return { value, version };
+  }
   return {
     async read<T>(path: string) {
-      const result = await get(root + path, {
+      const pathname = key(path);
+      const result = await get(pathname, {
         access: "private",
         useCache: false,
         token,
@@ -38,36 +64,41 @@ export function blobCommerceStore(): CommerceStore {
       });
       if (!result || result.statusCode !== 200) return undefined;
       const value = JSON.parse(await new Response(result.stream).text()) as T;
-      if (strongVersion(result.blob.etag)) return { value, version: result.blob.etag };
+      if (strongVersion(result.blob.etag)) return checked(path, value, result.blob.etag);
 
       // HTTP content transformations can make a GET ETag weak. Obtain the
       // authoritative object ETag from the Blob API; never blindly strip W/.
-      const before = await head(root + path, { token });
+      const before = await head(pathname, { token });
       if (!strongVersion(before.etag))
         throw new CommerceError("Storage cannot provide a conditional record version.", 503);
       if (result.blob.etag.startsWith("W/") && result.blob.etag.slice(2) === before.etag)
-        return { value, version: before.etag };
+        return checked(path, value, before.etag);
 
       // Unrelated/missing HTTP tags require a consistent body read between two
       // matching metadata versions. A changed version is a conflict, not permission
       // to overwrite. All body reads bypass the private Blob CDN cache.
-      const fresh = await get(root + path, {
+      const fresh = await get(pathname, {
         access: "private", useCache: false, token,
         headers: { "Accept-Encoding": "identity" },
       });
       if (!fresh || fresh.statusCode !== 200)
         throw new CommerceError("This record changed. Refresh and retry.", 409);
       const currentValue = JSON.parse(await new Response(fresh.stream).text()) as T;
-      const after = await head(root + path, { token });
+      const after = await head(pathname, { token });
       if (!strongVersion(after.etag) || before.etag !== after.etag)
         throw new CommerceError("This record changed. Refresh and retry.", 409);
-      return { value: currentValue, version: after.etag };
+      return checked(path, currentValue, after.etag);
     },
     async write(path, value, version) {
       if (version !== undefined && !strongVersion(version))
         throw new CommerceError("Storage cannot provide a conditional record version.", 503);
+      if (transfer.test(path)) {
+        if (version !== undefined)
+          throw new CommerceError("Transfer claims cannot be overwritten.", 409);
+        value = { ...(value as object), scope: root };
+      }
       try {
-        await put(root + path, JSON.stringify(value), {
+        await put(key(path), JSON.stringify(value), {
           token,
           access: "private",
           addRandomSuffix: false,
@@ -93,12 +124,13 @@ export function blobCommerceStore(): CommerceStore {
     async list(prefix, cursor) {
       const result = await list({
         token,
-        prefix: root + prefix,
+        prefix: key(prefix, true),
         cursor,
         limit: 100,
       });
       return {
-        paths: result.blobs.map((b) => b.pathname.slice(root.length)),
+        paths: result.blobs.filter(b => b.pathname.startsWith(root + prefix))
+          .map(b => b.pathname.slice(root.length)),
         cursor: result.hasMore ? result.cursor : undefined,
       };
     },

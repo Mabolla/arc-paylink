@@ -1,13 +1,79 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 const sdk = vi.hoisted(() => ({ get: vi.fn(), head: vi.fn(), put: vi.fn(), list: vi.fn() }));
 vi.mock("@vercel/blob", () => sdk);
-import { blobCommerceStore, root } from "./store";
+import { blobCommerceStore } from "./store";
+import { ARC_CHAIN_ID } from "../arc";
+const root = `commerce/v2/prj_paylink/preview/chain-${ARC_CHAIN_ID}/`;
 
 function response(value: unknown, etag: string) {
   return { statusCode: 200, stream: new Response(JSON.stringify(value)).body, blob: { etag } };
 }
 afterEach(() => { vi.resetAllMocks(); vi.unstubAllEnvs(); });
-function store() { vi.stubEnv("BLOB_READ_WRITE_TOKEN", "test-private-token"); return blobCommerceStore(); }
+function store(env = "preview", project = "prj_paylink") {
+  vi.stubEnv("BLOB_READ_WRITE_TOKEN", "test-private-token");
+  vi.stubEnv("VERCEL", "1");
+  vi.stubEnv("VERCEL_ENV", env);
+  vi.stubEnv("VERCEL_PROJECT_ID", project);
+  return blobCommerceStore();
+}
+
+describe("commerce deployment boundaries", () => {
+  const legacy = `commerce/v1/chain-${ARC_CHAIN_ID}/`;
+  function sharedBlob() {
+    const data = new Map<string, unknown>();
+    sdk.get.mockImplementation(path => data.has(path) ? response(data.get(path), '"v1"') : null);
+    sdk.put.mockImplementation((path, body, options) => {
+      if (data.has(path) && !options.allowOverwrite) throw new Error("already exists");
+      data.set(path, JSON.parse(body));
+    });
+    sdk.list.mockImplementation(({ prefix }) => ({
+      blobs: [...data.keys()].filter(p => p.startsWith(prefix)).map(pathname => ({ pathname })),
+    }));
+    return data;
+  }
+
+  it("isolates reads, writes and lists by environment and project without pilot fallback", async () => {
+    const data = sharedBlob();
+    data.set(legacy + "orders/pilot.json", {});
+    const preview = store();
+    const live = store("production");
+    const monitor = store("production", "prj_monitor");
+    await preview.write("orders/a.json", "preview");
+    expect(await live.read("orders/a.json")).toBeUndefined();
+    expect(await live.read("orders/pilot.json")).toBeUndefined();
+    expect((await live.list("orders/")).paths).toEqual([]);
+    await live.write("orders/a.json", "live");
+    expect((await monitor.list("orders/")).paths).toEqual([]);
+    expect((await preview.read("orders/a.json"))?.value).toBe("preview");
+    expect((await live.read("orders/a.json"))?.value).toBe("live");
+    expect((await live.list("orders/")).paths).toEqual(["orders/a.json"]);
+    await expect(live.read("../preview/orders/a.json")).rejects.toMatchObject({ status: 400 });
+  });
+
+  it("reserves a transfer once across scopes and keeps historical claims spent", async () => {
+    const data = sharedBlob();
+    const path = `transfers/0x${"a".repeat(64)}.json`;
+    const old = `transfers/0x${"b".repeat(64)}.json`;
+    const claim = { orderId: "same-id" };
+    data.set(legacy + old, claim);
+    const preview = store();
+    const live = store("production");
+    await preview.write(path, claim);
+    expect((await preview.read(path))?.value).toMatchObject(claim);
+    await expect(preview.write(path, claim, '"v1"')).rejects.toMatchObject({ status: 409 });
+    for (const key of [path, old]) {
+      await expect(live.read(key)).rejects.toMatchObject({ status: 409 });
+      await expect(live.write(key, claim)).rejects.toMatchObject({ status: 409 });
+    }
+  });
+
+  it("rejects ambiguous hosted configuration before accessing Blob", () => {
+    expect(() => store("production", "")).toThrow(/scope/);
+    expect(() => store("preview", "prj_../bad")).toThrow(/scope/);
+    expect(() => store("unknown")).toThrow(/scope/);
+    expect(() => store("")).toThrow(/scope/);
+  });
+});
 
 describe("private Blob conditional record versions", () => {
   it("uses an uncached body and its strong version without extra metadata reads", async () => {
