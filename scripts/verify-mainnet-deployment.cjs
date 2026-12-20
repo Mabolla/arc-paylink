@@ -87,6 +87,7 @@ async function main() {
       client.getCode({ address: factory }),
       client.getCode({ address: implementation }),
       readDeploymentReceipt(client, deployment.transactionHash, {
+        blockNumber: BigInt(deployment.blockNumber),
         onRetry: ({ attempt, delayMs }) => {
           console.warn(`Historical deployment receipt unavailable; retry ${attempt}/4 in ${delayMs}ms`);
         },
@@ -109,6 +110,7 @@ async function main() {
   if (implementationCode.toLowerCase() !== escrowArtifact.deployedBytecode.toLowerCase()) {
     fail("implementation bytecode does not match the compiled ArcPayLinkEscrow artifact");
   }
+  if (receipt.transactionHash !== deployment.transactionHash) fail("deployment transaction mismatch");
   if (receipt.status !== "success") fail("deployment transaction did not succeed");
   if (receipt.blockNumber !== BigInt(deployment.blockNumber)) fail("deployment block mismatch");
   if (receipt.contractAddress?.toLowerCase() !== factory.toLowerCase()) fail("receipt factory mismatch");

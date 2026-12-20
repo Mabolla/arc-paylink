@@ -7,6 +7,51 @@ const { TransactionReceiptNotFoundError } = require("viem");
 const hash = `0x${"1".repeat(64)}`;
 
 describe("historical deployment receipt verification input", () => {
+  const blockNumber = 21876743n;
+  const blockHash = `0x${"2".repeat(64)}`;
+  const receipt = { transactionHash: hash, blockNumber, blockHash, transactionIndex: 0, status: "success" };
+  const options = { blockNumber, wait: async () => {} };
+  function missingIndex() {
+    return {
+      getTransactionReceipt: vi.fn().mockRejectedValue(new TransactionReceiptNotFoundError({ hash })),
+      getBlock: vi.fn().mockResolvedValue({ number: blockNumber, hash: blockHash, transactions: [hash] }),
+      getBlockReceipts: vi.fn().mockResolvedValue([receipt]),
+    };
+  }
+
+  it("recovers the original receipt from the canonical block after four misses", async () => {
+    const client = missingIndex();
+    await expect(readDeploymentReceipt(client, hash, options)).resolves.toBe(receipt);
+    expect(client.getTransactionReceipt).toHaveBeenCalledTimes(4);
+    expect(client.getBlockReceipts).toHaveBeenCalledWith({ blockNumber });
+  });
+
+  it.each([
+    { rows: [] },
+    { rows: [receipt, receipt] },
+    { rows: [{ ...receipt, transactionHash: blockHash }] },
+    { rows: [{ ...receipt, blockHash: hash }] },
+    { rows: [{ ...receipt, blockNumber: 1n }] },
+    { rows: [{ ...receipt, transactionIndex: 1 }] },
+  ])("rejects missing or inconsistent evidence #%#", async ({ rows }) => {
+    const client = missingIndex();
+    client.getBlockReceipts.mockResolvedValue(rows);
+    await expect(readDeploymentReceipt(client, hash, options)).rejects.toThrow(/inconsistent/);
+  });
+
+  it("requires canonical inclusion before fetching receipts", async () => {
+    const client = missingIndex();
+    client.getBlock.mockResolvedValue({ number: blockNumber, hash: blockHash, transactions: [] });
+    await expect(readDeploymentReceipt(client, hash, options)).rejects.toThrow(/absent/);
+    expect(client.getBlockReceipts).not.toHaveBeenCalled();
+  });
+
+  it("fails closed if block receipts are unavailable", async () => {
+    const client = missingIndex();
+    client.getBlockReceipts.mockRejectedValue(new Error("method unavailable"));
+    await expect(readDeploymentReceipt(client, hash, options)).rejects.toThrow(/method unavailable/);
+  });
+
   it("recovers a transient missing receipt without changing the returned evidence", async () => {
     const receipt = { status: "success", blockNumber: 21876743n, contractAddress: "factory" };
     const getTransactionReceipt = vi.fn()

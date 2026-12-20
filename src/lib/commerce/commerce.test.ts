@@ -14,6 +14,13 @@ import { createMerchantMcp } from "./mcp";
 import { publicOrder, type Order } from "./types";
 import { applyCircleNotification, verifyCircleSignature } from "./webhook";
 import { IS_ARC_MAINNET } from "../arc";
+import { POST as mcpPost } from "../../app/api/business/mcp/route";
+
+const context = vi.hoisted(() => ({ service: undefined as CommerceService | undefined }));
+vi.mock("./http", async (original) => ({
+  ...(await original<typeof import("./http")>()),
+  commerce: () => context.service!,
+}));
 
 const recipient = "0x1111111111111111111111111111111111111111";
 const sender = "0x2222222222222222222222222222222222222222";
@@ -354,9 +361,32 @@ describe("company agent and signed background updates", () => {
       verifyCircleSignature(raw, signature, { ...key, algorithm: "none" }),
     ).toBe(false);
   });
-  it("settles a correlated webhook without the customer browser and handles replay idempotently", async () => {
+  it("settles once without a browser, exposes the receipt via MCP and rejects revoked access", async () => {
     const s = await setup();
+    context.service = s.service;
+    const agent = await s.service.issueReader(s.principal, "Receipt reader");
+    const read = () => mcpPost(new Request("https://example.com/api/business/mcp", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${agent.token}`,
+        accept: "application/json, text/event-stream",
+        "content-type": "application/json",
+        "mcp-protocol-version": "2025-03-26",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: { name: "list_payment_events", arguments: {} },
+      }),
+    }));
+    async function events() {
+      const response = await read();
+      expect(response.status).toBe(200);
+      const { result } = await response.json();
+      expect(result.isError).not.toBe(true);
+      return JSON.parse(result.content[0].text).events;
+    }
     await s.payments.prepare(s.order.id, "session", walletId);
+    expect(await events()).toEqual([]);
     const event = {
       notificationId: randomUUID(),
       notificationType: "transactions.outbound",
@@ -369,7 +399,15 @@ describe("company agent and signed background updates", () => {
       },
     };
     await applyCircleNotification(event, s.payments);
+    const first = await events();
+    expect(first).toMatchObject([{
+      type: "payment.confirmed",
+      order: { id: s.order.id, status: "paid", receipt: { transactionHash: hash, blockNumber: "100" } },
+    }]);
     await applyCircleNotification(event, s.payments);
+    expect(await events()).toEqual(first);
+    await s.service.revokeKey(s.principal, agent.key.id);
+    expect((await read()).status).toBe(401);
     expect((await s.service.checkout(s.order.id)).value.status).toBe("paid");
     expect((await s.service.events(s.principal)).events).toHaveLength(1);
     expect(s.provider.prepare).toHaveBeenCalledTimes(1);
